@@ -1,0 +1,52 @@
+{
+  "name": "XCPC Workstation",
+  "id": "dev.xcpc.workstation",
+  "version": "0.12.1",
+  "build": 51,
+  "rust": ".",
+  "capabilities": {
+    "webview": {
+      "hosts": [
+        "challenges.cloudflare.com"
+      ],
+      "runtimeOrigin": true
+    },
+    "clipboard": true,
+    "statusBar": true,
+    "application": true,
+    "windows": true,
+    "openUrl": {
+      "schemes": [
+        "https",
+        "http"
+      ]
+    }
+  },
+  "updater": {
+    "github": "lihaoze123/xcpc-workstation",
+    "publicKey": "pwNYzmuxVIlJQUm37UN13Bl14aXIFbYnEx/WmZ8zXME=",
+    "channels": {
+      "preview": "https://github.com/lihaoze123/xcpc-workstation/releases/download/update-preview/latest.json"
+    }
+  },
+  "window": {
+    "titleBar": {
+      "style": "hidden",
+      "height": 44
+    },
+    "defaultSize": {
+      "width": 1280,
+      "height": 820
+    },
+    "minSize": {
+      "width": 960,
+      "height": 640
+    },
+    "restoreBounds": true
+  },
+  "dependencies": {
+    "nsh-icon": "^0.2.4",
+    "nsh-icon-lucide": "^0.2.4",
+    "nsh-o11y": "^0.2.0"
+  }
+}

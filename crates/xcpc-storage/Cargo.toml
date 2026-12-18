@@ -1,0 +1,27 @@
+[package]
+name = "xcpc-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xcpc-domain.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+sha2.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+imagesize.workspace = true
+image.workspace = true
+png.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+pulldown-cmark.workspace = true
+chrono.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,1685 @@
+//! 训练 → 做题 (Phase 10 §2): VP groups and loose problems, VP results entering training,
+//! and board contests bound to OJ contests (`training/bindings.json`).
+//!
+//! Status is derived at runtime and never stored per VP: the latest manual event in
+//! `training/logs.jsonl` (keyed by the stable `board:<contest>/<label>` identity) wins; otherwise
+//! VP runs decide (`ac` / `attempted` / `todo`); an AC that OJ sync pulled for a bound problem
+//! then lifts anything below `ac` to `upsolved`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use xcpc_domain::{
+    BoundProblem, ContestBinding, Difficulty, ProblemSource, SyncedProblemStatus, TrainingBindings,
+    TrainingLogEntry, TrainingLogStatus, TrainingStatus, encode_contest_group_note,
+    resolve_manual_status,
+};
+use xcpc_info::{BoardMedal, InfoService, VpSession, default_problem_label};
+use xcpc_plugin::PluginManager;
+use xcpc_storage::Workspace;
+use xcpc_sync::{
+    DifficultyBook, DifficultyResolver, PracticeLogItem, SyncDb, build_contest_problem_url_offline,
+    list_recent_official_contests, now_rfc3339_utc, parse_rfc3339_to_unix_secs, practice_log_items,
+    resolve_problem_url_offline, unix_secs_to_rfc3339_utc,
+};
+
+use crate::info::{err_json, info_err_code, ok_json};
+use crate::state::State;
+use crate::types::{ActionResult, JsonReportResultJs};
+
+/// Everything 训练 → 做题 shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeView {
+    /// One group per VP'd contest: the active VP first, then by latest VP, newest first.
+    pub vp_groups: Vec<PracticeVpGroup>,
+    /// Official OJ contests imported for upsolving (Phase 10.5 §2.2), newest activity first.
+    pub contest_groups: Vec<PracticeContestGroup>,
+    /// Loose problems still open (`todo` / `attempted`), newest first.
+    pub loose: Vec<PracticeLogItem>,
+    /// Loose problems that reached `ac` / `upsolved`, newest first.
+    pub done: Vec<PracticeLogItem>,
+    /// The contest a loose Codeforces / AtCoder problem (or a VP problem bound to one) belongs
+    /// to, by its 做题 key: the GUI's 「比赛」 grouping keys rounds by `platform + contest`.
+    pub derived_contests: BTreeMap<String, DerivedContest>,
+    /// The user's own groups (`training/practice-groups.json`), in sidebar order.
+    pub custom_groups: Vec<xcpc_domain::PracticeGroup>,
+}
+
+/// A loose problem's contest, read off its problem key (`1999A` → Codeforces 1999).
+#[derive(Debug, Clone, Serialize)]
+pub struct DerivedContest {
+    /// Same shape as [`PracticeContestGroup::key`]: `contest:<platform>:<contest_id>`.
+    pub key: String,
+    pub platform: String,
+    pub contest_id: String,
+    /// The synced contest name, else `Codeforces 1999` / `AtCoder ABC350`.
+    pub title: String,
+}
+
+/// The contest id in a Codeforces (`1999A`, `1999D1`) or AtCoder (`abc350_a`) problem key.
+pub fn contest_of_problem_key(platform: &str, key: &str) -> Option<String> {
+    let key = key.trim();
+    match platform {
+        "codeforces" => {
+            let digits: String = key.chars().take_while(char::is_ascii_digit).collect();
+            (!digits.is_empty() && digits.len() < key.len()).then_some(digits)
+        }
+        "atcoder" => key
+            .rsplit_once('_')
+            .map(|(c, _)| c.to_ascii_lowercase())
+            .filter(|c| !c.is_empty()),
+        _ => None,
+    }
+}
+
+/// `items` are `(做题 key, platform, problem key)`.
+fn derived_contests<'a>(
+    db: &SyncDb,
+    items: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> BTreeMap<String, DerivedContest> {
+    let names: HashMap<(String, String), String> = db
+        .list_contests()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            (
+                (
+                    c.platform.to_ascii_lowercase(),
+                    c.contest_id.to_ascii_lowercase(),
+                ),
+                c.name,
+            )
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (key, platform, problem_key) in items {
+        let platform = platform.trim().to_ascii_lowercase();
+        let Some(cid) = contest_of_problem_key(&platform, problem_key) else {
+            continue;
+        };
+        let title = names
+            .get(&(platform.clone(), cid.to_ascii_lowercase()))
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| match platform.as_str() {
+                "codeforces" => format!("Codeforces {cid}"),
+                _ => format!("AtCoder {}", cid.to_ascii_uppercase()),
+            });
+        out.insert(
+            key.to_owned(),
+            DerivedContest {
+                key: format!("contest:{platform}:{cid}"),
+                platform,
+                contest_id: cid,
+                title,
+            },
+        );
+    }
+    out
+}
+
+/// One official OJ contest imported for upsolving (same visual shape as a VP group, without standings).
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeContestGroup {
+    /// Stable group key: `contest:<platform>:<contest_id>`.
+    pub key: String,
+    pub platform: String,
+    pub contest_id: String,
+    pub title: String,
+    /// Problems at `ac` / `upsolved`.
+    pub done: usize,
+    pub total: usize,
+    /// Open problems first, then done ones (ordered by `problem_key`).
+    pub problems: Vec<PracticeLogItem>,
+    /// Unix seconds of the group's latest activity, for ordering.
+    pub updated_at: i64,
+}
+
+/// Result returned by `training_bind_contest` (Phase 10.5 §1.4).
+#[derive(Debug, Clone, Serialize)]
+pub struct BindContestResult {
+    pub matched: usize,
+    pub total: usize,
+    pub unmatched_labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ContestBinding>,
+}
+
+/// Result returned by `training_import_contest_upsolve` (Phase 10.5 §2.2).
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportContestUpsolveResult {
+    pub key: String,
+    pub platform: String,
+    pub contest_id: String,
+    pub contest_name: String,
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+/// One contest the user VP'd (all its VPs share the problems' status).
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeVpGroup {
+    pub contest_id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_title: Option<String>,
+    /// The VP shown on the group header (the running one, else the latest).
+    pub session: VpSession,
+    pub active: bool,
+    pub duration_seconds: u64,
+    /// Rank / medal of the latest finished VP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_medal: Option<BoardMedal>,
+    /// Problems at `ac` / `upsolved`.
+    pub done: usize,
+    pub total: usize,
+    /// Bound OJ contest URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_url: Option<String>,
+    /// Open problems first (most solved on site first), then done ones, by label order.
+    pub problems: Vec<PracticeBoardProblem>,
+    /// In-contest AC problems (`vp_status == Ac && status == Ac`), ordered by label index.
+    /// Populated for unfinished VP groups (`done < total`) so the UI can render the collapsed
+    /// "赛中已过 N 题" drawer (Phase 10.5 §2.1).
+    pub in_contest_ac: Vec<PracticeBoardProblem>,
+    /// Problems the user removed from this round (latest manual event `clear`), by label order.
+    /// They count toward neither `done` nor `total`.
+    pub removed: Vec<PracticeBoardProblem>,
+    /// Unix seconds of the round's latest activity (a VP started or ended, a status change),
+    /// for ordering it among the other groups.
+    pub updated_at: i64,
+}
+
+/// One problem of a VP'd contest.
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeBoardProblem {
+    /// `board:<contest_id>/<label>`.
+    pub key: String,
+    pub label: String,
+    pub index: usize,
+    pub status: TrainingStatus,
+    /// Teams that solved it on site (when the contest data is cached).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solved_count: Option<usize>,
+    /// Bound OJ problem, else the bound contest page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Bound OJ problem key (e.g. `"1999A"` or `"abc350_a"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem_key: Option<String>,
+    /// Backfilled title from `oj_sync.db` when bound to an OJ problem (Phase 10.5 §1.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Backfilled native raw rating from `oj_sync.db` when bound to an OJ problem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difficulty_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difficulty_label_en: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difficulty_color: Option<String>,
+    /// Self-rated difficulty (on the board key, else the bound OJ problem).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<Difficulty>,
+    /// The bound problem was set on this row by hand.
+    pub manual_binding: bool,
+    /// What the VP runs alone say (restoring a removed problem writes this back).
+    pub vp_status: TrainingStatus,
+}
+
+fn is_done(status: TrainingStatus) -> bool {
+    status == TrainingStatus::Ac
+}
+
+fn contest_labels(svc: &InfoService, contest_id: &str) -> Option<(Vec<String>, Value)> {
+    let summary = svc.get_board_contest_meta(contest_id).ok()??;
+    let mut meta = summary.meta;
+    if meta.problem_count == 0 && summary.problem_count > 0 {
+        meta.problem_count = summary.problem_count;
+    }
+    meta.ensure_problem_labels();
+    if meta.problem_labels.is_empty()
+        && summary.is_cached
+        && let Ok(data) = svc.load_board_contest_data(contest_id, false)
+    {
+        let mut cached_meta = data.meta;
+        cached_meta.ensure_problem_labels();
+        if !cached_meta.problem_labels.is_empty() {
+            meta.problem_labels = cached_meta.problem_labels;
+        }
+    }
+    let extra = serde_json::to_value(&meta.extra).unwrap_or(Value::Null);
+    Some((meta.problem_labels, extra))
+}
+
+/// Appends an `ac` event for every problem accepted in the VP whose status is not already
+/// `ac` / `upsolved`. Returns how many were written.
+pub fn record_vp_acs(
+    svc: &InfoService,
+    ws: &Workspace,
+    session_id: &str,
+) -> Result<usize, (String, String)> {
+    let storage = |e: xcpc_storage::Error| (e.code().to_owned(), e.to_string());
+    let (session, runs) = crate::vp_store::get_vp_session_with_runs(Some(ws), svc, session_id)?
+        .ok_or_else(|| {
+            (
+                "not_found".to_owned(),
+                format!("VP session not found: {session_id}"),
+            )
+        })?;
+    let mut first_ac: BTreeMap<usize, u64> = BTreeMap::new();
+    for run in runs.iter().filter(|r| r.status.is_accepted()) {
+        let at = first_ac.entry(run.problem_index).or_insert(u64::MAX);
+        *at = (*at).min(run.timestamp_seconds);
+    }
+    if first_ac.is_empty() {
+        return Ok(0);
+    }
+    let (labels, extra) = contest_labels(svc, &session.contest_id).unzip();
+    let labels = labels.unwrap_or_default();
+    let contest_url = extra
+        .as_ref()
+        .and_then(|e| e.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let logs = ws.read_training_logs().map_err(storage)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let mut written = 0;
+    for (index, at) in first_ac {
+        let label = labels
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| default_problem_label(index));
+        let source = ProblemSource::board(&session.contest_id, &label);
+        let current = resolve_manual_status(&logs, "", std::slice::from_ref(&source));
+        if current.is_some_and(is_done) {
+            continue;
+        }
+        let ac_at = session
+            .started_at
+            .saturating_add(i64::try_from(at).unwrap_or(0))
+            .min(now);
+        let entry = TrainingLogEntry {
+            title: Some(format!("{} {label}", session.contest_title)),
+            url: contest_url.clone(),
+            ..TrainingLogEntry::for_problem(
+                unix_secs_to_rfc3339_utc(ac_at),
+                None,
+                Some(source),
+                TrainingLogStatus::Ac,
+            )
+        };
+        ws.append_training_log(&entry).map_err(storage)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Assembles 训练 → 做题 using built-in difficulty specs.
+pub fn practice_view(
+    svc: &InfoService,
+    ws: &Workspace,
+    db: &SyncDb,
+) -> Result<PracticeView, (String, String)> {
+    practice_view_with_resolver(svc, ws, db, &DifficultyResolver::from_builtin())
+}
+
+/// Assembles 训练 → 做题 with an explicit [`DifficultyResolver`].
+pub fn practice_view_with_resolver(
+    svc: &InfoService,
+    ws: &Workspace,
+    db: &SyncDb,
+    resolver: &DifficultyResolver,
+) -> Result<PracticeView, (String, String)> {
+    let storage = |e: xcpc_storage::Error| (e.code().to_owned(), e.to_string());
+    let sync = |e: xcpc_sync::SyncError| ("sync".to_owned(), e.to_string());
+
+    let logs = ws.read_training_logs().map_err(storage)?;
+    let bindings = ws.read_training_bindings().map_err(storage)?;
+    let book = DifficultyBook::from_workspace(ws).map_err(sync)?;
+
+    // Sessions come newest first; group them by contest keeping that order.
+    let mut order: Vec<String> = Vec::new();
+    let mut by_contest: HashMap<String, Vec<VpSession>> = HashMap::new();
+    for session in crate::vp_store::list_vp_sessions(Some(ws), svc, None, None)? {
+        if !by_contest.contains_key(&session.contest_id) {
+            order.push(session.contest_id.clone());
+        }
+        by_contest
+            .entry(session.contest_id.clone())
+            .or_default()
+            .push(session);
+    }
+
+    let mut vp_groups = Vec::with_capacity(order.len());
+    for contest_id in order {
+        let sessions = by_contest.remove(&contest_id).unwrap_or_default();
+        let group = vp_group(
+            ws, svc, db, resolver, &book, &logs, &bindings, contest_id, sessions,
+        )?;
+        vp_groups.push(group);
+    }
+    vp_groups.sort_by_key(|g| !g.active);
+
+    let mut grouped_map: HashMap<(String, String), (String, Vec<PracticeLogItem>)> = HashMap::new();
+    let mut loose_all: Vec<PracticeLogItem> = Vec::new();
+    for mut item in practice_log_items(db, ws).map_err(sync)? {
+        if let Some(d) = book.get_key(&item.key) {
+            item.difficulty = Some(d);
+        }
+        if let Some(cid) = item.contest_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let plat = item.platform.trim().to_ascii_lowercase();
+            let cid_owned = cid.trim().to_owned();
+            let entry = grouped_map
+                .entry((plat.clone(), cid_owned.clone()))
+                .or_insert_with(|| {
+                    let fallback_title = format!("{} {}", plat.to_ascii_uppercase(), cid_owned);
+                    let title = item
+                        .contest_name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(fallback_title);
+                    (title, Vec::new())
+                });
+            if let Some(ref cname) = item.contest_name
+                && !cname.trim().is_empty()
+            {
+                entry.0 = cname.clone();
+            }
+            entry.1.push(item);
+        } else {
+            loose_all.push(item);
+        }
+    }
+
+    let mut contest_groups: Vec<PracticeContestGroup> = grouped_map
+        .into_iter()
+        .map(|((platform, contest_id), (title, mut problems))| {
+            problems.sort_by(|a, b| {
+                is_done(a.status)
+                    .cmp(&is_done(b.status))
+                    .then_with(|| a.problem_key.cmp(&b.problem_key))
+            });
+            let done = problems.iter().filter(|p| is_done(p.status)).count();
+            let total = problems.len();
+            let updated_at = problems
+                .iter()
+                .map(|p| p.updated_at.max(p.added_at))
+                .max()
+                .unwrap_or(0);
+            PracticeContestGroup {
+                key: format!("contest:{platform}:{contest_id}"),
+                platform,
+                contest_id,
+                title,
+                done,
+                total,
+                problems,
+                updated_at,
+            }
+        })
+        .collect();
+    contest_groups.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    let board_items = vp_groups.iter().flat_map(|g| {
+        g.problems.iter().chain(g.removed.iter()).filter_map(|p| {
+            Some((
+                p.key.as_str(),
+                p.platform.as_deref()?,
+                p.problem_key.as_deref()?,
+            ))
+        })
+    });
+    let derived_contests = derived_contests(
+        db,
+        loose_all
+            .iter()
+            .map(|it| {
+                (
+                    it.key.as_str(),
+                    it.platform.as_str(),
+                    it.problem_key.as_str(),
+                )
+            })
+            .chain(board_items),
+    );
+    // Merge synced OJ problems automatically into Practice (Phase 11 §2.1),
+    // skipping any already tracked via VP bindings, contest groups, manual logs, or explicit Clear.
+    {
+        let mut seen_keys: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for g in &vp_groups {
+            for p in g.problems.iter().chain(g.removed.iter()) {
+                if let (Some(plat), Some(pk)) = (&p.platform, &p.problem_key) {
+                    seen_keys.insert((
+                        plat.trim().to_ascii_lowercase(),
+                        pk.trim().to_ascii_lowercase(),
+                    ));
+                }
+            }
+        }
+        for g in &contest_groups {
+            for p in &g.problems {
+                seen_keys.insert((
+                    p.platform.trim().to_ascii_lowercase(),
+                    p.problem_key.trim().to_ascii_lowercase(),
+                ));
+            }
+        }
+        for p in &loose_all {
+            seen_keys.insert((
+                p.platform.trim().to_ascii_lowercase(),
+                p.problem_key.trim().to_ascii_lowercase(),
+            ));
+        }
+        let mut cleared_at: HashMap<(String, String), i64> = HashMap::new();
+        for e in &logs {
+            if let Some(ref src) = e.source {
+                let k = (
+                    src.platform.trim().to_ascii_lowercase(),
+                    src.id.trim().to_ascii_lowercase(),
+                );
+                let ts = parse_rfc3339_to_unix_secs(&e.at).unwrap_or(0);
+                if e.status == TrainingLogStatus::Clear {
+                    cleared_at.insert(k, ts);
+                } else {
+                    cleared_at.remove(&k);
+                }
+            }
+        }
+        if let Ok(subs) = db.list_submissions(None) {
+            struct OjAgg {
+                platform: String,
+                problem_key: String,
+                title: Option<String>,
+                url: Option<String>,
+                ac: bool,
+                latest_at: i64,
+                earliest_at: i64,
+            }
+            let mut oj_map: HashMap<(String, String), OjAgg> = HashMap::new();
+            for sub in subs {
+                let p_low = sub.platform.trim().to_ascii_lowercase();
+                let k_low = sub.problem_key.trim().to_ascii_lowercase();
+                if p_low.is_empty() || k_low.is_empty() || p_low == "local" || p_low == "board" {
+                    continue;
+                }
+                let canon = (p_low.clone(), k_low.clone());
+                if seen_keys.contains(&canon) {
+                    continue;
+                }
+                let is_ac = matches!(
+                    sub.verdict.trim().to_ascii_uppercase().as_str(),
+                    "AC" | "OK" | "ACCEPTED"
+                );
+                let agg = oj_map.entry(canon).or_insert_with(|| OjAgg {
+                    platform: p_low,
+                    problem_key: sub.problem_key.clone(),
+                    title: sub.problem_title.clone(),
+                    url: sub.problem_url.clone(),
+                    ac: false,
+                    latest_at: sub.submitted_at,
+                    earliest_at: sub.submitted_at,
+                });
+                agg.ac |= is_ac;
+                if sub.submitted_at > agg.latest_at {
+                    agg.latest_at = sub.submitted_at;
+                }
+                if sub.submitted_at > 0
+                    && (agg.earliest_at == 0 || sub.submitted_at < agg.earliest_at)
+                {
+                    agg.earliest_at = sub.submitted_at;
+                }
+                if agg.title.is_none() && sub.problem_title.is_some() {
+                    agg.title = sub.problem_title;
+                }
+                if agg.url.is_none() && sub.problem_url.is_some() {
+                    agg.url = sub.problem_url;
+                }
+            }
+            for (canon, agg) in oj_map {
+                if let Some(&c_at) = cleared_at.get(&canon)
+                    && c_at >= agg.latest_at
+                {
+                    continue;
+                }
+                let key = format!("{}:{}", canon.0, canon.1);
+                let title = agg.title.and_then(|t| {
+                    let s = xcpc_domain::strip_problem_id_prefix(
+                        &t,
+                        &agg.problem_key,
+                        Some(&agg.platform),
+                    );
+                    (!s.is_empty()).then_some(s)
+                });
+                let difficulty = book.get_key(&key);
+                loose_all.push(PracticeLogItem {
+                    key,
+                    platform: agg.platform,
+                    problem_key: agg.problem_key,
+                    title,
+                    url: agg.url,
+                    difficulty,
+                    library_problem_id: None,
+                    status: if agg.ac {
+                        TrainingStatus::Ac
+                    } else {
+                        TrainingStatus::Attempted
+                    },
+                    added_at: agg.earliest_at,
+                    updated_at: agg.latest_at,
+                    contest_id: None,
+                    contest_name: None,
+                });
+            }
+        }
+    }
+
+    let custom_groups = ws.read_practice_groups().map_err(storage)?.groups;
+    let (done, loose) = loose_all.into_iter().partition(|item| is_done(item.status));
+    Ok(PracticeView {
+        vp_groups,
+        contest_groups,
+        loose,
+        done,
+        derived_contests,
+        custom_groups,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vp_group(
+    ws: &Workspace,
+    svc: &InfoService,
+    db: &SyncDb,
+    resolver: &DifficultyResolver,
+    book: &DifficultyBook,
+    logs: &[TrainingLogEntry],
+    bindings: &TrainingBindings,
+    contest_id: String,
+    sessions: Vec<VpSession>,
+) -> Result<PracticeVpGroup, (String, String)> {
+    let info = |e: xcpc_info::InfoError| (info_err_code(&e).to_owned(), e.to_string());
+    let summary = svc.get_board_contest_meta(&contest_id).map_err(info)?;
+    let mut ac = BTreeMap::<usize, bool>::new();
+    for session in &sessions {
+        for run in crate::vp_store::list_vp_runs(Some(ws), svc, &session.id)? {
+            let solved = ac.entry(run.problem_index).or_default();
+            *solved |= run.status.is_accepted();
+        }
+    }
+    let labels = match &summary {
+        Some(s) => {
+            let mut meta = s.meta.clone();
+            if meta.problem_count == 0 && s.problem_count > 0 {
+                meta.problem_count = s.problem_count;
+            }
+            meta.ensure_problem_labels();
+            if meta.problem_labels.is_empty()
+                && s.is_cached
+                && let Ok(data) = svc.load_board_contest_data(&contest_id, false)
+            {
+                let mut cached_meta = data.meta;
+                cached_meta.ensure_problem_labels();
+                meta.problem_labels = cached_meta.problem_labels;
+            }
+            meta.problem_labels
+        }
+        None => {
+            let count = ac.keys().next_back().map_or(0, |max| max + 1);
+            (0..count).map(default_problem_label).collect()
+        }
+    };
+    let header = sessions
+        .iter()
+        .find(|s| s.ended_at.is_none())
+        .or_else(|| sessions.first())
+        .cloned()
+        .expect("a VP group has at least one session");
+    let active = header.ended_at.is_none();
+    let latest_finished = sessions.iter().find(|s| s.ended_at.is_some());
+    let vp_activity = sessions
+        .iter()
+        .map(|s| s.ended_at.unwrap_or(s.started_at).max(s.started_at))
+        .max()
+        .unwrap_or(0);
+    let log_activity = logs
+        .iter()
+        .filter(|e| {
+            e.source
+                .as_ref()
+                .and_then(ProblemSource::board_parts)
+                .is_some_and(|(c, _)| c == contest_id)
+        })
+        .filter_map(|e| parse_rfc3339_to_unix_secs(&e.at))
+        .max()
+        .unwrap_or(0);
+
+    // On-site solve counts need the cached contest data; skip them otherwise.
+    let solved_counts: Option<Vec<usize>> = summary
+        .as_ref()
+        .filter(|s| s.is_cached)
+        .and_then(|_| {
+            crate::vp_store::compute_vp_standings(Some(ws), svc, &header.id, None, None, None).ok()
+        })
+        .map(|st| st.problem_stats.iter().map(|p| p.solved_count).collect());
+
+    let binding = bindings.contests.get(&contest_id);
+    let mut removed = Vec::new();
+    let mut problems: Vec<PracticeBoardProblem> = Vec::with_capacity(labels.len());
+    for (index, label) in labels.iter().enumerate() {
+        {
+            let source = ProblemSource::board(&contest_id, label);
+            let latest = latest_manual_event(logs, &source);
+            let latest_status = latest.map(|(s, _)| s);
+            let latest_at = latest.and_then(|(_, at)| at);
+            let from_vp = match ac.get(&index) {
+                Some(true) => TrainingStatus::Ac,
+                Some(false) => TrainingStatus::Attempted,
+                None => TrainingStatus::Todo,
+            };
+            let mut status = latest_status
+                .and_then(TrainingLogStatus::to_training_status)
+                .unwrap_or(from_vp);
+            let bound = binding.and_then(|b| b.problems.get(label));
+            let mut oj_ac = false;
+            let mut problem_key = None;
+            let mut title = None;
+            let mut rating = None;
+            let mut difficulty_label = None;
+            let mut difficulty_label_en = None;
+            let mut difficulty_color = None;
+            if let Some(oj) = bound.and_then(BoundProblem::source) {
+                let (synced, latest_oj_ac_at) = db
+                    .get_problem_sync_status_with_ac_at(std::slice::from_ref(&oj))
+                    .unwrap_or_default();
+                oj_ac = synced.ac;
+                status = lift_by_oj(status, synced, latest_oj_ac_at, latest_at);
+                problem_key = Some(oj.id.clone());
+                if let Ok(Some(meta)) = db.lookup_problem_meta(&oj.platform, &oj.id) {
+                    title = meta
+                        .title
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|t| {
+                            xcpc_domain::strip_problem_id_prefix(&t, &oj.id, Some(&oj.platform))
+                        })
+                        .filter(|s| !s.is_empty());
+                    rating = meta.raw_rating;
+                    if let Some(display) = resolver.resolve_display(&oj.platform, rating) {
+                        difficulty_label = Some(display.label);
+                        difficulty_label_en = display.label_en;
+                        difficulty_color = Some(display.color);
+                    }
+                }
+            }
+            // Removed from the round, unless it got solved on the OJ since.
+            let is_removed = latest_status == Some(TrainingLogStatus::Clear) && !oj_ac;
+            let board_key = format!("board:{}", source.id);
+            let difficulty = book.get_key(&board_key).or_else(|| {
+                bound
+                    .and_then(BoundProblem::source)
+                    .and_then(|oj| book.get(&oj.platform, &oj.id))
+            });
+            let row = PracticeBoardProblem {
+                key: board_key,
+                label: label.clone(),
+                index,
+                status,
+                solved_count: solved_counts.as_ref().and_then(|c| c.get(index).copied()),
+                url: bound
+                    .map(|b| b.url.clone())
+                    .or_else(|| binding.map(|b| b.url.clone()))
+                    .filter(|u| !u.is_empty()),
+                platform: bound.and_then(|b| b.platform.clone()),
+                problem_key,
+                title,
+                rating,
+                difficulty_label,
+                difficulty_label_en,
+                difficulty_color,
+                difficulty,
+                manual_binding: bound.is_some_and(|b| b.manual),
+                vp_status: from_vp,
+            };
+            if is_removed {
+                removed.push(row);
+            } else {
+                problems.push(row);
+            }
+        }
+    }
+    problems.sort_by(|a, b| {
+        is_done(a.status).cmp(&is_done(b.status)).then_with(|| {
+            if is_done(a.status) {
+                a.index.cmp(&b.index)
+            } else {
+                b.solved_count
+                    .cmp(&a.solved_count)
+                    .then_with(|| a.index.cmp(&b.index))
+            }
+        })
+    });
+    let done = problems.iter().filter(|p| is_done(p.status)).count();
+    let total = problems.len();
+    let in_contest_ac = if done < total {
+        let mut list: Vec<PracticeBoardProblem> = problems
+            .iter()
+            .filter(|p| p.vp_status == TrainingStatus::Ac && p.status == TrainingStatus::Ac)
+            .cloned()
+            .collect();
+        list.sort_by_key(|p| p.index);
+        list
+    } else {
+        Vec::new()
+    };
+    Ok(PracticeVpGroup {
+        title: header.contest_title.clone(),
+        short_title: summary.as_ref().and_then(|s| s.meta.short_title.clone()),
+        duration_seconds: summary.as_ref().map_or(0, |s| s.duration_seconds),
+        final_rank: latest_finished.and_then(|s| s.final_rank),
+        final_medal: latest_finished.and_then(|s| s.final_medal),
+        done,
+        total,
+        binding_url: binding.map(|b| b.url.clone()).filter(|u| !u.is_empty()),
+        contest_id,
+        session: header,
+        active,
+        problems,
+        in_contest_ac,
+        removed,
+        updated_at: vp_activity.max(log_activity),
+    })
+}
+
+/// The latest manual event on `source` in the logs (`clear` included), with its Unix timestamp.
+fn latest_manual_event(
+    logs: &[TrainingLogEntry],
+    source: &ProblemSource,
+) -> Option<(TrainingLogStatus, Option<i64>)> {
+    logs.iter()
+        .rev()
+        .find(|e| e.matches_problem("", std::slice::from_ref(source)))
+        .map(|e| {
+            let ts = parse_rfc3339_to_unix_secs(&e.at).filter(|&t| t > 0);
+            (e.status, ts)
+        })
+}
+
+/// An OJ AC on a bound problem lifts it to `Ac` (unless the user explicitly set
+/// `todo`/`attempted` *after* the latest OJ AC timestamp per §1.5).
+fn lift_by_oj(
+    status: TrainingStatus,
+    synced: SyncedProblemStatus,
+    latest_oj_ac_at: Option<i64>,
+    latest_manual_at: Option<i64>,
+) -> TrainingStatus {
+    if synced.ac && !is_done(status) {
+        if matches!(status, TrainingStatus::Todo | TrainingStatus::Attempted)
+            && let Some(m_at) = latest_manual_at
+            && latest_oj_ac_at.is_none_or(|ac_at| m_at > ac_at)
+        {
+            return status;
+        }
+        TrainingStatus::Ac
+    } else if synced.attempted && matches!(status, TrainingStatus::None | TrainingStatus::Todo) {
+        TrainingStatus::Attempted
+    } else {
+        status
+    }
+}
+
+/// Returns canonical `(platform, problem_key)` pairs for problems that were NOT AC'd during a VP
+/// but are now effectively `Ac` (either via bound OJ AC or manual `ac` log), used by progression
+/// achievements ("亡羊补牢").
+pub fn vp_post_contest_ac_keys(
+    svc: &InfoService,
+    ws: &Workspace,
+    db: &SyncDb,
+) -> std::collections::HashSet<(String, String)> {
+    let mut keys = std::collections::HashSet::new();
+    let Ok(view) = practice_view(svc, ws, db) else {
+        return keys;
+    };
+    for group in view.vp_groups {
+        for prob in group.problems {
+            if prob.vp_status != TrainingStatus::Ac && prob.status == TrainingStatus::Ac {
+                if let (Some(p), Some(k)) = (&prob.platform, &prob.problem_key) {
+                    keys.insert((p.trim().to_ascii_lowercase(), k.trim().to_ascii_lowercase()));
+                }
+                if let Some((p, k)) = prob.key.split_once(':') {
+                    keys.insert((p.trim().to_ascii_lowercase(), k.trim().to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Resolves `url` with the enabled OJ plugins (offline) into a bound problem.
+fn bound_problem(pm: &PluginManager, data_dir: &Path, url: &str, manual: bool) -> BoundProblem {
+    match resolve_problem_url_offline(pm, data_dir, url)
+        .ok()
+        .flatten()
+    {
+        Some(r) => BoundProblem {
+            url: r.url,
+            platform: Some(r.platform.trim().to_ascii_lowercase()),
+            id: Some(r.problem_key.trim().to_owned()),
+            manual,
+        },
+        None => BoundProblem {
+            url: url.to_owned(),
+            platform: None,
+            id: None,
+            manual,
+        },
+    }
+}
+
+/// Binds a board contest to an OJ contest URL (empty: unbind). Each label asks enabled OJ plugins'
+/// optional `buildContestProblemUrl(contestUrl, label)` first, falling back to `<url>/problem/<label>`.
+/// Rows bound by hand are kept. Returns both the updated bindings and the match summary.
+pub fn bind_contest_with_report(
+    svc: &InfoService,
+    ws: &Workspace,
+    pm: &PluginManager,
+    data_dir: &Path,
+    contest_id: &str,
+    url: &str,
+) -> Result<(TrainingBindings, BindContestResult), (String, String)> {
+    let storage = |e: xcpc_storage::Error| (e.code().to_owned(), e.to_string());
+    let mut bindings = ws.read_training_bindings().map_err(storage)?;
+    let url = url.trim().trim_end_matches('/');
+    let (matched, total, unmatched_labels) = if url.is_empty() {
+        bindings.contests.remove(contest_id);
+        (0, 0, Vec::new())
+    } else {
+        let (labels, _) = contest_labels(svc, contest_id).ok_or_else(|| {
+            (
+                "not_found".to_owned(),
+                format!("board contest not found: {contest_id}"),
+            )
+        })?;
+        let total = labels.len();
+        let previous = bindings.contests.remove(contest_id).unwrap_or_default();
+        let mut problems = BTreeMap::new();
+        let mut unmatched = Vec::new();
+        for label in labels {
+            if let Some(kept) = previous.problems.get(&label).filter(|p| p.manual) {
+                problems.insert(label, kept.clone());
+                continue;
+            }
+            let candidate = build_contest_problem_url_offline(pm, url, &label)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("{url}/problem/{label}"));
+            let bound = bound_problem(pm, data_dir, &candidate, false);
+            if bound.source().is_some() {
+                problems.insert(label, bound);
+            } else {
+                unmatched.push(label);
+            }
+        }
+        let matched = problems.len();
+        bindings.contests.insert(
+            contest_id.to_owned(),
+            ContestBinding {
+                url: url.to_owned(),
+                problems,
+            },
+        );
+        (matched, total, unmatched)
+    };
+    ws.write_training_bindings(&bindings).map_err(storage)?;
+    let report = BindContestResult {
+        matched,
+        total,
+        unmatched_labels,
+        binding: bindings.contests.get(contest_id).cloned(),
+    };
+    Ok((bindings, report))
+}
+
+/// Binds a board contest to an OJ contest URL (empty: unbind), returning updated bindings.
+pub fn bind_contest(
+    svc: &InfoService,
+    ws: &Workspace,
+    pm: &PluginManager,
+    data_dir: &Path,
+    contest_id: &str,
+    url: &str,
+) -> Result<TrainingBindings, (String, String)> {
+    bind_contest_with_report(svc, ws, pm, data_dir, contest_id, url).map(|(b, _)| b)
+}
+
+/// Imports all unsolved problems from a recent official OJ contest into `training/logs.jsonl`,
+/// tagged with the contest group metadata so they appear as an independent upsolve group
+/// (Phase 10.5 §2.2).
+pub fn import_official_contest_upsolve(
+    ws: &Workspace,
+    db: &SyncDb,
+    resolver: &DifficultyResolver,
+    platform: &str,
+    contest_id: &str,
+    contest_name: Option<&str>,
+) -> Result<ImportContestUpsolveResult, (String, String)> {
+    let storage = |e: xcpc_storage::Error| (e.code().to_owned(), e.to_string());
+    let sync = |e: xcpc_sync::SyncError| ("sync".to_owned(), e.to_string());
+    if ws.is_read_only() {
+        return Err(storage(xcpc_storage::Error::ReadOnly));
+    }
+    let plat = platform.trim().to_ascii_lowercase();
+    let cid = contest_id.trim();
+    if plat.is_empty() || cid.is_empty() {
+        return Err((
+            "invalid".to_owned(),
+            "platform and contest_id are required".to_owned(),
+        ));
+    }
+
+    let contests = list_recent_official_contests(db, Some(ws), resolver, None).map_err(sync)?;
+    let Some(contest) = contests
+        .into_iter()
+        .find(|c| c.platform.eq_ignore_ascii_case(&plat) && c.contest_id == cid)
+    else {
+        return Err((
+            "not_found".to_owned(),
+            format!("no unsolved problems found for contest {plat}:{cid}"),
+        ));
+    };
+
+    let effective_name = contest_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| contest.contest_name.clone());
+    let group_note = encode_contest_group_note(&plat, cid, &effective_name);
+
+    // Check which items are already in this exact contest group so repeated imports stay idempotent.
+    let existing_in_group: std::collections::HashSet<String> = practice_log_items(db, ws)
+        .map_err(sync)?
+        .into_iter()
+        .filter(|item| {
+            item.contest_id.as_deref() == Some(cid) && item.platform.eq_ignore_ascii_case(&plat)
+        })
+        .map(|item| item.key.to_ascii_lowercase())
+        .collect();
+
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let now = now_rfc3339_utc();
+    for prob in &contest.unsolved_problems {
+        let key = format!("{plat}:{}", prob.problem_key.trim().to_ascii_lowercase());
+        if existing_in_group.contains(&key) {
+            skipped += 1;
+            continue;
+        }
+        let source = ProblemSource {
+            platform: plat.clone(),
+            id: prob.problem_key.clone(),
+            url: prob.url.clone(),
+            difficulty: None,
+        };
+        let entry = TrainingLogEntry {
+            at: now.clone(),
+            problem_id: None,
+            source: Some(source),
+            status: TrainingLogStatus::Todo,
+            title: prob.title.clone(),
+            url: prob.url.clone(),
+            platform: Some(plat.clone()),
+            difficulty: None,
+            tags: Vec::new(),
+            note: Some(group_note.clone()),
+        };
+        ws.append_training_log(&entry).map_err(storage)?;
+        imported += 1;
+    }
+
+    Ok(ImportContestUpsolveResult {
+        key: format!("contest:{plat}:{cid}"),
+        platform: plat,
+        contest_id: cid.to_owned(),
+        contest_name: effective_name,
+        imported,
+        skipped,
+    })
+}
+
+/// Binds one board problem to an OJ problem URL by hand (empty: drop the row's binding).
+pub fn bind_problem(
+    ws: &Workspace,
+    pm: &PluginManager,
+    data_dir: &Path,
+    contest_id: &str,
+    label: &str,
+    url: &str,
+) -> Result<TrainingBindings, (String, String)> {
+    let storage = |e: xcpc_storage::Error| (e.code().to_owned(), e.to_string());
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(("invalid".to_owned(), "problem label is empty".to_owned()));
+    }
+    let mut bindings = ws.read_training_bindings().map_err(storage)?;
+    let url = url.trim();
+    let contest = bindings.contests.entry(contest_id.to_owned()).or_default();
+    if url.is_empty() {
+        contest.problems.remove(label);
+    } else {
+        contest
+            .problems
+            .insert(label.to_owned(), bound_problem(pm, data_dir, url, true));
+    }
+    if contest.url.is_empty() && contest.problems.is_empty() {
+        bindings.contests.remove(contest_id);
+    }
+    ws.write_training_bindings(&bindings).map_err(storage)?;
+    Ok(bindings)
+}
+
+/// Sets the status of a 做题 problem by key: `board:<contest>/<label>` for VP problems, else a
+/// loose problem's key. `clear` removes it from 做题.
+pub fn set_practice_status(
+    ws: &Workspace,
+    db: &SyncDb,
+    key: &str,
+    status: TrainingLogStatus,
+) -> Result<(), (String, String)> {
+    let storage = |e: xcpc_storage::Error| (e.code().to_owned(), e.to_string());
+    if ws.is_read_only() {
+        return Err(storage(xcpc_storage::Error::ReadOnly));
+    }
+    if let Some(board) = xcpc_domain::parse_board_problem_ref(key) {
+        let entry =
+            TrainingLogEntry::for_problem(xcpc_sync::now_rfc3339_utc(), None, Some(board), status);
+        return ws.append_training_log(&entry).map_err(storage);
+    }
+    match xcpc_sync::set_practice_status(db, ws, key, status) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            "not_found".to_owned(),
+            format!("problem not in practice: {key}"),
+        )),
+        Err(xcpc_sync::SyncError::Storage(e)) => Err(storage(e)),
+        Err(e) => Err(("sync".to_owned(), e.to_string())),
+    }
+}
+
+impl State {
+    fn practice_workspace(&self) -> Result<Workspace, JsonReportResultJs> {
+        let ws = self.core.lock().unwrap().workspace.clone();
+        ws.ok_or_else(|| err_json("no_workspace", "no workspace is open"))
+    }
+
+    /// Records the finished VP's AC problems into the open workspace. Background behaviour:
+    /// no workspace, read-only or failures are silent.
+    pub(crate) fn record_vp_acs_silently(&self, svc: &InfoService, session_id: &str) {
+        let Ok(ws) = self.practice_workspace() else {
+            return;
+        };
+        if ws.is_read_only() {
+            return;
+        }
+        if let Ok(n) = record_vp_acs(svc, &ws, session_id)
+            && n > 0
+        {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// 训练 → 做题: VP groups, official contest upsolve groups, and loose problems.
+    pub fn training_practice(&self) -> JsonReportResultJs {
+        let ws = match self.practice_workspace() {
+            Ok(ws) => ws,
+            Err(e) => return e,
+        };
+        let (dir, svc) = match self.open_info_service() {
+            Ok(pair) => pair,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let db = match SyncDb::open(&dir) {
+            Ok(db) => db,
+            Err(e) => return err_json("sync", e.to_string()),
+        };
+        let resolver = DifficultyResolver::from_data_dir(&dir);
+        match practice_view_with_resolver(&svc, &ws, &db, &resolver) {
+            Ok(view) => ok_json(&view),
+            Err((code, msg)) => err_json(code, msg),
+        }
+    }
+
+    /// Changes the custom 做题 groups and returns them (`{ groups }`):
+    /// - `{ "op": "create", "name" }` adds an empty group at the end;
+    /// - `{ "op": "rename", "name", "to" }`;
+    /// - `{ "op": "delete", "name" }` drops the group, never its problems;
+    /// - `{ "op": "move", "keys": [...], "name"? }` takes the problems out of every group and,
+    ///   with `name`, puts them into that one.
+    pub fn training_practice_groups_edit(&self, req_json: &str) -> JsonReportResultJs {
+        let ws = match self.practice_workspace() {
+            Ok(ws) => ws,
+            Err(e) => return e,
+        };
+        let req: PracticeGroupsEdit = match serde_json::from_str(req_json) {
+            Ok(r) => r,
+            Err(e) => return err_json("invalid_request", e.to_string()),
+        };
+        let mut groups = match ws.read_practice_groups() {
+            Ok(g) => g,
+            Err(e) => return err_json(e.code(), e.to_string()),
+        };
+        if let Err((code, msg)) = apply_groups_edit(&mut groups, req) {
+            return err_json(code, msg);
+        }
+        if let Err(e) = ws.write_practice_groups(&groups) {
+            return err_json(e.code(), e.to_string());
+        }
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        ok_json(&groups)
+    }
+
+    /// Sets a 做题 problem's status (`todo` / `attempted` / `ac` / `upsolved` / `clear`).
+    pub fn training_practice_set_status(&self, key: &str, status: &str) -> ActionResult {
+        let ws = match self.practice_workspace() {
+            Ok(ws) => ws,
+            Err(_) => return ActionResult::err("no_workspace", "no workspace is open"),
+        };
+        let Some(status) = TrainingLogStatus::parse(status) else {
+            return ActionResult::err("invalid", format!("invalid status: {status}"));
+        };
+        let dir = match self.effective_data_dir() {
+            Ok(d) => d,
+            Err(e) => return ActionResult::err("data_dir", e),
+        };
+        let db = match SyncDb::open(&dir) {
+            Ok(db) => db,
+            Err(e) => return ActionResult::err("sync", e.to_string()),
+        };
+        match set_practice_status(&ws, &db, key, status) {
+            Ok(()) => {
+                self.revision.fetch_add(1, Ordering::AcqRel);
+                ActionResult::ok()
+            }
+            Err((code, msg)) => ActionResult::err(code, msg),
+        }
+    }
+
+    /// Binds a VP'd contest to an OJ contest URL (empty URL unbinds), returning
+    /// `{ matched, total, unmatched_labels, binding? }`.
+    pub fn training_bind_contest(&self, contest_id: &str, url: &str) -> JsonReportResultJs {
+        let ws = match self.practice_workspace() {
+            Ok(ws) => ws,
+            Err(e) => return e,
+        };
+        let (dir, svc) = match self.open_info_service() {
+            Ok(pair) => pair,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let pm = PluginManager::new(&dir);
+        match bind_contest_with_report(&svc, &ws, &pm, &dir, contest_id, url) {
+            Ok((_, report)) => {
+                self.revision.fetch_add(1, Ordering::AcqRel);
+                ok_json(&report)
+            }
+            Err((code, msg)) => err_json(code, msg),
+        }
+    }
+
+    /// Binds one VP problem to an OJ problem URL by hand (empty URL drops it).
+    pub fn training_bind_problem(
+        &self,
+        contest_id: &str,
+        label: &str,
+        url: &str,
+    ) -> JsonReportResultJs {
+        let ws = match self.practice_workspace() {
+            Ok(ws) => ws,
+            Err(e) => return e,
+        };
+        let dir = match self.effective_data_dir() {
+            Ok(d) => d,
+            Err(e) => return err_json("data_dir", e),
+        };
+        let pm = PluginManager::new(&dir);
+        match bind_problem(&ws, &pm, &dir, contest_id, label, url) {
+            Ok(bindings) => {
+                self.revision.fetch_add(1, Ordering::AcqRel);
+                ok_json(&bindings.contests.get(contest_id))
+            }
+            Err((code, msg)) => err_json(code, msg),
+        }
+    }
+
+    /// Lists recent official OJ contests with unsolved problems (Phase 10.5 §2.2).
+    pub fn training_recent_official_contests(&self, limit: Option<usize>) -> JsonReportResultJs {
+        let dir = match self.effective_data_dir() {
+            Ok(d) => d,
+            Err(e) => return err_json("data_dir", e),
+        };
+        let db = match SyncDb::open(&dir) {
+            Ok(db) => db,
+            Err(e) => return err_json("sync", e.to_string()),
+        };
+        let resolver = DifficultyResolver::from_data_dir(&dir);
+        let ws = self.core.lock().unwrap().workspace.clone();
+        match list_recent_official_contests(&db, ws.as_ref(), &resolver, limit.or(Some(30))) {
+            Ok(list) => ok_json(&list),
+            Err(e) => err_json("sync", e.to_string()),
+        }
+    }
+
+    /// Imports unsolved problems of a recent official OJ contest into `training/logs.jsonl`
+    /// as an independent official contest upsolve group (Phase 10.5 §2.2).
+    pub fn training_import_contest_upsolve(
+        &self,
+        platform: &str,
+        contest_id: &str,
+        contest_name: Option<&str>,
+    ) -> JsonReportResultJs {
+        let ws = match self.practice_workspace() {
+            Ok(ws) => ws,
+            Err(e) => return e,
+        };
+        let dir = match self.effective_data_dir() {
+            Ok(d) => d,
+            Err(e) => return err_json("data_dir", e),
+        };
+        let db = match SyncDb::open(&dir) {
+            Ok(db) => db,
+            Err(e) => return err_json("sync", e.to_string()),
+        };
+        let resolver = DifficultyResolver::from_data_dir(&dir);
+        match import_official_contest_upsolve(
+            &ws,
+            &db,
+            &resolver,
+            platform,
+            contest_id,
+            contest_name,
+        ) {
+            Ok(res) => {
+                if res.imported > 0 {
+                    self.revision.fetch_add(1, Ordering::AcqRel);
+                }
+                ok_json(&res)
+            }
+            Err((code, msg)) => err_json(code, msg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use xcpc_info::{BoardRuleSet, BoardRunStatus};
+    use xcpc_plugin::{OjContest, OjSubmission};
+    use xcpc_storage::init_workspace;
+
+    const TEST_SRK_JSON: &str = r#"{
+        "type": "general",
+        "version": "0.3.10",
+        "contest": {
+            "title": { "text": "ABC 350" },
+            "startAt": "2026-06-01T00:00:00Z",
+            "duration": [300, "min"]
+        },
+        "problems": [
+            { "alias": "A" },
+            { "alias": "B" },
+            { "alias": "C" }
+        ],
+        "rows": [
+            {
+                "user": { "id": "u1", "name": "Team 1" },
+                "score": { "value": 1, "time": [10, "min"] },
+                "statuses": [
+                    { "result": "AC", "time": [10, "min"], "tries": 1 },
+                    { "result": null },
+                    { "result": null }
+                ]
+            }
+        ]
+    }"#;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "xcpc-practice-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn bind_contest_atcoder_report_and_metadata_backfill_and_in_contest_ac() {
+        let ws_dir = TestDir::new("ws1");
+        let data_dir = TestDir::new("data1");
+        init_workspace(ws_dir.path()).unwrap();
+        let ws = Workspace::open(ws_dir.path(), false).unwrap();
+        let svc = InfoService::open(data_dir.path().join("info.db")).unwrap();
+        let pm = PluginManager::new(data_dir.path());
+        let mut db = SyncDb::open(data_dir.path()).unwrap();
+
+        let srk_file = data_dir.path().join("abc350.srk.json");
+        std::fs::write(&srk_file, TEST_SRK_JSON).unwrap();
+        let cid = svc.import_local_board(&srk_file).unwrap().id;
+        let session =
+            crate::vp_store::start_vp(Some(&ws), &svc, &cid, "Me", false, BoardRuleSet::default())
+                .unwrap();
+        // Solve A in-contest; leave B and C unsolved.
+        crate::vp_store::add_vp_run(
+            Some(&ws),
+            &svc,
+            &session.id,
+            0,
+            300,
+            BoardRunStatus::Ac,
+            None,
+            None,
+        )
+        .unwrap();
+        crate::vp_store::finish_vp(Some(&ws), &svc, &session.id, None).unwrap();
+
+        // Bind to AtCoder contest URL -> uses atcoder plugin's buildContestProblemUrl!
+        let (_, report) = bind_contest_with_report(
+            &svc,
+            &ws,
+            &pm,
+            data_dir.path(),
+            &cid,
+            "https://atcoder.jp/contests/abc350",
+        )
+        .unwrap();
+        assert_eq!(report.total, 3);
+        assert_eq!(report.matched, 3);
+        assert!(report.unmatched_labels.is_empty());
+        let binding = report.binding.unwrap();
+        assert_eq!(
+            binding.problems["A"].url,
+            "https://atcoder.jp/contests/abc350/tasks/abc350_a"
+        );
+        assert_eq!(binding.problems["A"].id.as_deref(), Some("abc350_a"));
+
+        // Seed cached metadata & an older OJ AC for A & B (t = 1000) in oj_sync.db.
+        db.upsert_submissions(
+            "atcoder",
+            &[
+                OjSubmission {
+                    submission_id: "1".into(),
+                    handle: "alice".into(),
+                    contest_id: Some("abc350".into()),
+                    problem_index: Some("A".into()),
+                    problem_key: "abc350_a".into(),
+                    problem_title: "Past ABCs".into(),
+                    problem_url: Some("https://atcoder.jp/contests/abc350/tasks/abc350_a".into()),
+                    raw_rating: Some(100.0),
+                    normalized_rating: None,
+                    tags: Vec::new(),
+                    verdict: "AC".into(),
+                    language: Some("C++".into()),
+                    submitted_at: 1_000,
+                },
+                OjSubmission {
+                    submission_id: "2".into(),
+                    handle: "alice".into(),
+                    contest_id: Some("abc350".into()),
+                    problem_index: Some("B".into()),
+                    problem_key: "abc350_b".into(),
+                    problem_title: "Dentist Aoki".into(),
+                    problem_url: Some("https://atcoder.jp/contests/abc350/tasks/abc350_b".into()),
+                    raw_rating: Some(450.0),
+                    normalized_rating: None,
+                    tags: Vec::new(),
+                    verdict: "AC".into(),
+                    language: Some("C++".into()),
+                    submitted_at: 1_000,
+                },
+            ],
+            "2026-06-01T00:00:00Z",
+        )
+        .unwrap();
+
+        let view = practice_view(&svc, &ws, &db).unwrap();
+        assert_eq!(view.vp_groups.len(), 1);
+        let g = &view.vp_groups[0];
+        // A is in-contest AC, B is OJ-lifted to Upsolved, C is Todo -> unfinished group (done=2 < total=3).
+        assert_eq!(g.done, 2);
+        assert_eq!(g.total, 3);
+        assert_eq!(g.in_contest_ac.len(), 1);
+        assert_eq!(g.in_contest_ac[0].label, "A");
+        assert_eq!(g.in_contest_ac[0].title.as_deref(), Some("Past ABCs"));
+        assert_eq!(g.in_contest_ac[0].rating, Some(100));
+        assert!(g.in_contest_ac[0].difficulty_color.is_some());
+
+        // §1.5 + §2.1: User marks in-contest AC problem A back to Todo (newer than OJ AC at t=1000).
+        set_practice_status(&ws, &db, &g.in_contest_ac[0].key, TrainingLogStatus::Todo).unwrap();
+        let view2 = practice_view(&svc, &ws, &db).unwrap();
+        let g2 = &view2.vp_groups[0];
+        assert_eq!(g2.done, 1); // Only B is done now; A moved back to open Todo.
+        assert!(g2.in_contest_ac.is_empty());
+        let prob_a = g2.problems.iter().find(|p| p.label == "A").unwrap();
+        assert_eq!(prob_a.status, TrainingStatus::Todo);
+    }
+
+    #[test]
+    fn import_official_contest_upsolve_creates_contest_group_and_is_idempotent() {
+        let ws_dir = TestDir::new("ws2");
+        let data_dir = TestDir::new("data2");
+        init_workspace(ws_dir.path()).unwrap();
+        let ws = Workspace::open(ws_dir.path(), false).unwrap();
+        let svc = InfoService::open(data_dir.path().join("info.db")).unwrap();
+        let mut db = SyncDb::open(data_dir.path()).unwrap();
+        let resolver = DifficultyResolver::from_builtin();
+
+        let t = parse_rfc3339_to_unix_secs("2026-06-10T14:00:00Z").unwrap();
+        db.upsert_submissions(
+            "codeforces",
+            &[
+                OjSubmission {
+                    submission_id: "10".into(),
+                    handle: "alice".into(),
+                    contest_id: Some("2000".into()),
+                    problem_index: Some("A".into()),
+                    problem_key: "2000A".into(),
+                    problem_title: "Primary Task".into(),
+                    problem_url: Some("https://codeforces.com/contest/2000/problem/A".into()),
+                    raw_rating: Some(800.0),
+                    normalized_rating: None,
+                    tags: Vec::new(),
+                    verdict: "AC".into(),
+                    language: None,
+                    submitted_at: t,
+                },
+                OjSubmission {
+                    submission_id: "11".into(),
+                    handle: "alice".into(),
+                    contest_id: Some("2000".into()),
+                    problem_index: Some("B".into()),
+                    problem_key: "2000B".into(),
+                    problem_title: "Seating in a Bus".into(),
+                    problem_url: Some("https://codeforces.com/contest/2000/problem/B".into()),
+                    raw_rating: Some(900.0),
+                    normalized_rating: None,
+                    tags: Vec::new(),
+                    verdict: "WA".into(),
+                    language: None,
+                    submitted_at: t + 100,
+                },
+            ],
+            "2026-06-10T15:00:00Z",
+        )
+        .unwrap();
+        db.upsert_contests(
+            "codeforces",
+            &[OjContest {
+                contest_id: "2000".into(),
+                name: "Codeforces Round 966 (Div. 3)".into(),
+                start_time: t,
+                duration_sec: 7200,
+                format: None,
+                url: None,
+            }],
+            "2026-06-10T15:00:00Z",
+        )
+        .unwrap();
+
+        let res1 = import_official_contest_upsolve(&ws, &db, &resolver, "codeforces", "2000", None)
+            .unwrap();
+        assert_eq!(res1.imported, 1);
+        assert_eq!(res1.skipped, 0);
+        assert_eq!(res1.key, "contest:codeforces:2000");
+
+        // Re-importing is idempotent.
+        let res2 = import_official_contest_upsolve(&ws, &db, &resolver, "codeforces", "2000", None)
+            .unwrap();
+        assert_eq!(res2.imported, 0);
+        assert_eq!(res2.skipped, 1);
+
+        let view = practice_view(&svc, &ws, &db).unwrap();
+        assert_eq!(view.contest_groups.len(), 1);
+        assert!(view.loose.is_empty());
+        assert_eq!(
+            view.contest_groups[0].title,
+            "Codeforces Round 966 (Div. 3)"
+        );
+        assert_eq!(view.contest_groups[0].done, 0);
+        assert_eq!(view.contest_groups[0].total, 1);
+        assert_eq!(view.contest_groups[0].problems[0].problem_key, "2000B");
+    }
+}
+
+/// One change to the custom 做题 groups (see [`State::training_practice_groups_edit`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PracticeGroupsEdit {
+    Create {
+        name: String,
+    },
+    Rename {
+        name: String,
+        to: String,
+    },
+    Delete {
+        name: String,
+    },
+    Move {
+        keys: Vec<String>,
+        name: Option<String>,
+    },
+}
+
+fn group_name(raw: &str) -> Result<String, (String, String)> {
+    xcpc_domain::normalize_group_name(raw).map_err(|_| {
+        (
+            "invalid_group_name".to_owned(),
+            "分组名不能为空，也不能太长。".to_owned(),
+        )
+    })
+}
+
+/// Applies one edit; names are unique and a key sits in at most one group. A move drops the
+/// groups it empties.
+pub fn apply_groups_edit(
+    groups: &mut xcpc_domain::PracticeGroups,
+    edit: PracticeGroupsEdit,
+) -> Result<(), (String, String)> {
+    let exists = |groups: &xcpc_domain::PracticeGroups, name: &str| {
+        groups.groups.iter().any(|g| g.name == name)
+    };
+    let duplicate = || ("group_exists".to_owned(), "已有同名分组。".to_owned());
+    let missing = |name: &str| ("not_found".to_owned(), format!("没有分组「{name}」。"));
+    match edit {
+        PracticeGroupsEdit::Create { name } => {
+            let name = group_name(&name)?;
+            if exists(groups, &name) {
+                return Err(duplicate());
+            }
+            groups.groups.push(xcpc_domain::PracticeGroup {
+                name,
+                keys: Vec::new(),
+            });
+        }
+        PracticeGroupsEdit::Rename { name, to } => {
+            let to = group_name(&to)?;
+            if to != name && exists(groups, &to) {
+                return Err(duplicate());
+            }
+            let g = groups
+                .groups
+                .iter_mut()
+                .find(|g| g.name == name)
+                .ok_or_else(|| missing(&name))?;
+            g.name = to;
+        }
+        PracticeGroupsEdit::Delete { name } => {
+            let before = groups.groups.len();
+            groups.groups.retain(|g| g.name != name);
+            if groups.groups.len() == before {
+                return Err(missing(&name));
+            }
+        }
+        PracticeGroupsEdit::Move { keys, name } => {
+            if let Some(name) = name.as_deref()
+                && !exists(groups, name)
+            {
+                return Err(missing(name));
+            }
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|k| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect();
+            let mut emptied = Vec::new();
+            for g in &mut groups.groups {
+                let had = !g.keys.is_empty();
+                g.keys.retain(|k| !keys.contains(k));
+                if had && g.keys.is_empty() {
+                    emptied.push(g.name.clone());
+                }
+            }
+            if let Some(name) = name
+                && let Some(g) = groups.groups.iter_mut().find(|g| g.name == name)
+            {
+                for k in keys {
+                    if !g.keys.contains(&k) {
+                        g.keys.push(k);
+                    }
+                }
+            }
+            // A group lives only while it holds problems (Phase 11C 第六轮).
+            groups
+                .groups
+                .retain(|g| !(emptied.contains(&g.name) && g.keys.is_empty()));
+        }
+    }
+    Ok(())
+}
