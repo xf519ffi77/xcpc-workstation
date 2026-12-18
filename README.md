@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="https://lihaoze123.github.io/xcpc-workstation/"><img src="https://img.shields.io/badge/Docs-%E5%9C%A8%E7%BA%BF%E6%96%87%E6%A1%A3-0B6989" alt="在线文档" /></a>
-  <a href="https://github.com/lihaoze123/xcpc-workstation/releases"><img src="https://img.shields.io/github/v/release/lihaoze123/xcpc-workstation?include_prereleases&label=Release&color=0B6989" alt="Release" /></a>
+  <a href="https://github.com/xf519ffi77/xcpc-workstation"><img src="https://img.shields.io/badge/Docs-%E5%9C%A8%E7%BA%BF%E6%96%87%E6%A1%A3-0B6989" alt="在线文档" /></a>
+  <a href="https://github.com/xf519ffi77/xcpc-workstation/releases"><img src="https://img.shields.io/github/v/release/xf519ffi77/xcpc-workstation?include_prereleases&label=Release&color=0B6989" alt="Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-52525B" alt="License" /></a>
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-52525B" alt="Platform" />
   <img src="https://img.shields.io/badge/QQ%E7%BE%A4-1134941278-0B6989" alt="QQ 群 1134941278" />
@@ -79,7 +79,7 @@
 
 ### 6. 命题、题面出版与数据包流转
 
-- **零 TeX 毫秒级排版与活引用组卷**：纯文本开放目录天然适配多人 Git 协作；内置原生 [Typst](https://typst.app/) 引擎与 `olymp-classic`、`cnoi-classic`、`minimal` 三套声明式模板（支持自定义与插件模板、富文本块编辑 ⇄ 源码无损往返、实时预览与定稿快照）。安装包内置 Latin Modern 与 JetBrains Mono，中文自动回退系统字体，方正出版字体配置见 [字体配置指南](https://lihaoze123.github.io/xcpc-workstation/publishing/fonts/)。
+- **零 TeX 毫秒级排版与活引用组卷**：纯文本开放目录天然适配多人 Git 协作；内置原生 [Typst](https://typst.app/) 引擎与 `olymp-classic`、`cnoi-classic`、`minimal` 三套声明式模板（支持自定义与插件模板、富文本块编辑 ⇄ 源码无损往返、实时预览与定稿快照）。安装包内置 Latin Modern 与 JetBrains Mono，中文自动回退系统字体，方正出版字体配置见 [字体配置指南](https://github.com/xf519ffi77/xcpc-workstationpublishing/fonts/)。
 - **严格题目构建与多生态互通**：调用本机 `g++`/`clang++` 与内置 `testlib.h`，覆盖传统题、stdio / 函数式交互题、多轮通信题与 OI 子任务，支持对拍、ASan/UBSan 体检、外部验题人试跑与 `--strict` 门禁；原生支持无损 `.xcpc.zip` 标准包、Polygon 导入与 DOMjudge / Hydro 导出。
 
 <p align="center">
@@ -90,7 +90,7 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/lihaoze123/xcpc-workstation/releases) 下载对应平台的安装包。桌面端与 `xcpc` 命令行工具分开发布。内置 AI 助手无需安装 CLI。
+前往 [GitHub Releases](https://github.com/xf519ffi77/xcpc-workstation/releases) 下载对应平台的安装包。桌面端与 `xcpc` 命令行工具分开发布。内置 AI 助手无需安装 CLI。
 
 | 平台 | 推荐安装包 | 说明 |
 | :--- | :--- | :--- |
@@ -145,11 +145,11 @@ xcpc -w ./my-xcpc package build interval-sum --strict
 
 ## 在线文档与社区反馈
 
-- **在线用户与开发者文档**：[https://lihaoze123.github.io/xcpc-workstation/](https://lihaoze123.github.io/xcpc-workstation/)
-  - [C++ 与编辑器环境配置](https://lihaoze123.github.io/xcpc-workstation/getting-started/cpp-environment/) · [内置 AI 助手与 MCP 接入](https://lihaoze123.github.io/xcpc-workstation/cli-mcp/builtin-ai/) · [扩展安装与插件开发（SDK）](https://lihaoze123.github.io/xcpc-workstation/plugins/) · [字体配置指南](https://lihaoze123.github.io/xcpc-workstation/publishing/fonts/)
+- **在线用户与开发者文档**：[https://github.com/xf519ffi77/xcpc-workstation](https://github.com/xf519ffi77/xcpc-workstation)
+  - [C++ 与编辑器环境配置](https://github.com/xf519ffi77/xcpc-workstationgetting-started/cpp-environment/) · [内置 AI 助手与 MCP 接入](https://github.com/xf519ffi77/xcpc-workstationcli-mcp/builtin-ai/) · [扩展安装与插件开发（SDK）](https://github.com/xf519ffi77/xcpc-workstationplugins/) · [字体配置指南](https://github.com/xf519ffi77/xcpc-workstationpublishing/fonts/)
 - **版本更新记录**：[`CHANGELOG.md`](./CHANGELOG.md) · **内部设计文档**：[`docs/`](./docs/README.md)
 - **QQ 用户交流群**：`1134941278`（欢迎交流日常刷题、本地 VP、离线百科、排版与出题体验）
-- **问题与建议**：提交 [GitHub Issue](https://github.com/lihaoze123/xcpc-workstation/issues)，可在桌面端 **「设置 → 关于 → 复制诊断信息」** 一键附带环境信息。
+- **问题与建议**：提交 [GitHub Issue](https://github.com/xf519ffi77/xcpc-workstation/issues)，可在桌面端 **「设置 → 关于 → 复制诊断信息」** 一键附带环境信息。
 
 <details>
 <summary><strong>从源码构建与开发测试（Nix Flake）</strong></summary>
@@ -184,3 +184,14 @@ scripts/package.sh --target linux
 - 内置综合题单 `builtin:sfoi-luogu` 改编自 **StudyingFather** 维护的 [`SFOI-Team/luogu-problem-list`](https://github.com/SFOI-Team/luogu-problem-list)（[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.zh) / [SATA](https://github.com/zTrix/sata-license)）。
 - 底层能力基于 [Typst](https://typst.app/)、[NSH](https://github.com/longbridge/nsh) 与 [MiTeX](https://github.com/mitex-rs/mitex)；内置离线回退包包含 [CeTZ](https://github.com/cetz-package/cetz)（LGPL-3.0）、[oxifmt](https://github.com/PgBiel/typst-oxifmt)、[Pinit](https://github.com/OrangeX4/typst-pinit)、[Mannot](https://github.com/y-nakagami/mannot) 与 [Tiptoe](https://github.com/Mc-Zen/tiptoe)。
 - 本项目采用 [Apache License 2.0](./LICENSE) 开源许可。
+
+
+---
+
+## 本机 Windows 实测与辅助工具（`tools/`）
+
+- 个人仓库地址：[https://github.com/xf519ffi77/xcpc-workstation](https://github.com/xf519ffi77/xcpc-workstation)
+- 本地运维与辅助脚本见 [`tools/README.md`](./tools/README.md)：
+  - `tools/workspace_doctor.py`：工作区跨机迁移只读体检、明文凭据防泄露扫描及 Windows 中文路径编码兼容预警；
+  - `tools/py_practice_runner.py`：面向本地可信代码的 Python 样例自动跑样与 unified diff 差异比对。
+- Windows 11 本机实测截图归档于 [`docs/local_screenshots/`](./docs/local_screenshots/)。
